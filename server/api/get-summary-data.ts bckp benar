@@ -1,0 +1,218 @@
+import fs from 'fs/promises'; // gunakan promise-based fs
+import path from 'path';
+import { DataFetcher } from '~/helpers/data-fetcher';
+import { cleanCharacterWithoutDash } from '~/helpers/utilities';
+import type { PositionData } from '~/helpers/data-fetcher';
+
+interface SummaryData {
+  name: string;
+  placement: number;
+  gain: number;
+  drawdown: number;
+  drawdownFloating: number;
+  profit: number;
+  winRate: string | null;
+  fileName: string;
+}
+
+const isCryptoSymbol = (symbol: string): boolean => {
+  const cryptoList = ['BTC', 'ETH', 'DOGE', 'XRP', 'SOL', 'ADA', 'USDT', 'LTC', 'BCH'];
+  return cryptoList.some((c) => symbol?.toUpperCase?.().includes(c));
+};
+
+// Helper aman parse number dari string/number
+const toNum = (v: any): number =>
+  typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(/[^\d.-]/g, '')) || 0;
+
+// Sum net profit per-trade = profit + swap + commission
+const sumNetProfit = (items: PositionData[]): number =>
+  items.reduce((s, t: any) => {
+    const p = toNum(t?.profit ?? 0);
+    const sw = toNum(t?.swap ?? 0);
+    const cm = toNum(t?.commission ?? 0);
+    return s + p + sw + cm;
+  }, 0);
+
+// Max drawdown berdasarkan running balance
+function calculateMaxDrawdown(history: PositionData[], startingBalance: number): number {
+  let balance = startingBalance;
+  let peak = startingBalance;
+  let maxDrawdown = 0;
+
+  for (const h of history as any[]) {
+    // gunakan net profit per trade untuk akurasi
+    const tradeNet = toNum(h?.profit ?? 0) + toNum(h?.swap ?? 0) + toNum(h?.commission ?? 0);
+    balance += tradeNet;
+
+    if (balance > peak) peak = balance;
+    const dd = peak - balance;
+    if (dd > maxDrawdown) maxDrawdown = dd;
+  }
+
+  return peak > 0 ? Number(((maxDrawdown / peak) * 100).toFixed(2)) : 0;
+}
+
+// Drawdown floating: (balance - equity)/balance
+function calculateDrawdownFloating(balance: number, equity: number): number {
+  if (balance <= 0) return 0;
+  const dd = ((balance - equity) / balance) * 100;
+  return Math.max(0, Number(dd.toFixed(2)));
+}
+
+export default defineEventHandler(async (event): Promise<SummaryData[]> => {
+  const query = getQuery(event);
+  const folder = query?.batch ? `history/${query.batch}` : 'database';
+  const batch = (query?.batch as string | null) || null;
+  const skipFilterCrypto = batch === '05_2025' || batch === '06_2025';
+  const databaseDir = path.join(process.cwd(), folder);
+
+  try {
+    const allFiles = await fs.readdir(databaseDir);
+
+    const datas = await Promise.all(
+      allFiles.map(async (file) => {
+        const filePath = path.join(folder, file);
+        const fileNameWoExtension = path.basename(file, path.extname(file));
+        const dataFetcher = new DataFetcher(filePath);
+
+        const name: string = dataFetcher.fetchByPropertyName('Name:') || '-';
+        const history: PositionData[] = dataFetcher.fetchDataPosition() || [];
+        const hasCrypto = !skipFilterCrypto && history.some((h) => isCryptoSymbol((h as any)?.symbol ?? ''));
+
+        // --- Ambil deposit/withdraw & equity ---
+        // Upayakan gunakan method khusus jika tersedia, fallback ke yang ada
+        const totalDeposit = toNum(
+          (dataFetcher as any).getTotalDeposit?.() ??
+            (dataFetcher as any).getDeposit?.() ??
+            0
+        );
+        const totalWithdraw = toNum(
+          (dataFetcher as any).getTotalWithdraw?.() ??
+            (dataFetcher as any).getWithdraw?.() ??
+            0
+        );
+        const netDeposit = Math.max(0, totalDeposit - totalWithdraw);
+
+        const equity =
+          typeof (dataFetcher as any).getEquity === 'function'
+            ? toNum((dataFetcher as any).getEquity())
+            : netDeposit; // fallback
+
+        // --- Variabel output ---
+        let gain = 0;
+        let drawdown = 0;
+        let drawdownFloating = 0;
+        let profit = 0; // akan diisi NET profit
+        let winRate: string | null = null;
+
+        // --- Cabang jika crypto perlu difilter ---
+        if (hasCrypto) {
+          const filtered = history.filter((h: any) => !isCryptoSymbol(h?.symbol ?? ''));
+
+          if (filtered.length === 0 || netDeposit <= 0) {
+            gain = 0;
+            drawdown = 0;
+            profit = 0;
+            winRate = null;
+            drawdownFloating = 0;
+          } else {
+            // NET profit (profit + swap + commission)
+            profit = sumNetProfit(filtered);
+
+            // GAIN pakai NET deposit
+            gain = Number(((profit / netDeposit) * 100).toFixed(2));
+
+            // DD pakai running balance dari NET profit
+            drawdown = calculateMaxDrawdown(filtered, netDeposit);
+
+            const balance = netDeposit + profit;
+            drawdownFloating = calculateDrawdownFloating(balance, equity);
+
+            const won = filtered.filter(
+              (t: any) => (t?.type === 'buy' || t?.type === 'sell') && toNum(t?.profit ?? 0) > 0
+            ).length;
+            const lost = filtered.filter(
+              (t: any) => (t?.type === 'buy' || t?.type === 'sell') && toNum(t?.profit ?? 0) < 0
+            ).length;
+            const total = won + lost;
+            winRate = total > 0 ? `${((won / total) * 100).toFixed(1)} %` : null;
+          }
+        } else {
+          // --- Tanpa filter crypto ---
+          // Coba dapatkan total gross profit + total swap + total commission (jika tersedia)
+          const grossProfit = toNum((dataFetcher as any).getTotalProfit?.() ?? 0);
+          const totalSwap = toNum((dataFetcher as any).getTotalSwap?.() ?? 0);
+          const totalCommission = toNum((dataFetcher as any).getTotalCommission?.() ?? 0);
+
+          // Asumsi awal: dataFetcher sudah net kalau bisa sediakan swap/commission total
+          let netProfit = grossProfit + totalSwap + totalCommission;
+
+          // Jika method swap/commission tidak tersedia, pastikan net dari per-trade
+          if (!(dataFetcher as any).getTotalSwap || !(dataFetcher as any).getTotalCommission) {
+            netProfit = sumNetProfit(history);
+          }
+
+          profit = netProfit;
+
+          // Gain pakai NET deposit
+          gain = netDeposit > 0 ? Number(((profit / netDeposit) * 100).toFixed(2)) : 0;
+
+          // DD pakai history penuh (running net profit)
+          // Jika punya method filter history khusus, gunakan; kalau tidak, pakai history apa adanya
+          const ddHistory =
+            typeof (dataFetcher as any).getFilteredHistory === 'function'
+              ? (dataFetcher as any).getFilteredHistory([])
+              : history;
+
+          drawdown = calculateMaxDrawdown(ddHistory, netDeposit);
+
+          const balance = netDeposit + profit;
+          drawdownFloating = calculateDrawdownFloating(balance, equity);
+
+          // Winrate dari DataFetcher jika tersedia, fallback hitung manual
+          if (typeof (dataFetcher as any).getWinrate === 'function') {
+            const wr = (dataFetcher as any).getWinrate();
+            winRate = Number.isFinite(wr) ? `${Number(wr).toFixed(1)} %` : null;
+          } else {
+            const won = history.filter(
+              (t: any) => (t?.type === 'buy' || t?.type === 'sell') && toNum(t?.profit ?? 0) > 0
+            ).length;
+            const lost = history.filter(
+              (t: any) => (t?.type === 'buy' || t?.type === 'sell') && toNum(t?.profit ?? 0) < 0
+            ).length;
+            const total = won + lost;
+            winRate = total > 0 ? `${((won / total) * 100).toFixed(1)} %` : null;
+          }
+        }
+
+        return {
+          name,
+          placement: 1,
+          gain,
+          drawdown,
+          drawdownFloating,
+          profit,
+          winRate,
+          fileName: fileNameWoExtension,
+        };
+      })
+    );
+
+    // Sorting: gain desc, dd asc (kalau gain sama), profit desc (kalau dd juga sama)
+    datas.sort((a, b) => {
+      if (b.gain === a.gain) {
+        if (a.drawdown === b.drawdown) return b.profit - a.profit;
+        return a.drawdown - b.drawdown;
+      }
+      return b.gain - a.gain;
+    });
+
+    // Penomoran placement
+    datas.forEach((d, i) => (d.placement = i + 1));
+
+    return datas;
+  } catch (err) {
+    console.error('Error reading leaderboard data:', err);
+    return [];
+  }
+});

@@ -1,0 +1,132 @@
+import fs from 'fs/promises' // gunakan promise-based fs
+import path from 'path'
+import { DataFetcher } from '~/helpers/data-fetcher'
+import { cleanCharacterWithoutDash } from '~/helpers/utilities'
+import type { PositionData } from '~/helpers/data-fetcher'
+
+interface SummaryData {
+  name: string;
+  placement: number;
+  gain: number;
+  drawdown: number;
+  drawdownFloating: number;
+  profit: number;
+  winRate: string | null;
+  fileName: string;
+}
+
+const isCryptoSymbol = (symbol: string): boolean => {
+  const cryptoList = ['BTC', 'ETH', 'DOGE', 'XRP', 'SOL', 'ADA', 'USDT', 'LTC', 'BCH'];
+  return cryptoList.some(c => symbol.toUpperCase().includes(c));
+};
+
+function calculateMaxDrawdown(history: PositionData[], deposit: number): number {
+  let balance = deposit;
+  let peak = deposit;
+  let maxDrawdown = 0;
+  for (const h of history) {
+    balance += h.profit ?? 0;
+    if (balance > peak) peak = balance;
+    const drawdown = peak - balance;
+    if (drawdown > maxDrawdown) maxDrawdown = drawdown;
+  }
+  return peak > 0 ? Number(((maxDrawdown / peak) * 100).toFixed(2)) : 0;
+}
+
+function calculateDrawdownFloating(balance: number, equity: number): number {
+  if (balance <= 0) return 0;
+  const dd = ((balance - equity) / balance) * 100;
+  return Math.max(0, Number(dd.toFixed(2)));
+}
+
+export default defineEventHandler(async (event): Promise<SummaryData[]> => {
+  const query = getQuery(event);
+  const folder = query?.batch ? `history/${query.batch}` : 'database';
+  const batch = query?.batch as string | null || null;
+  const skipFilterCrypto = batch === '05_2025' || batch === '06_2025';
+  const databaseDir = path.join(process.cwd(), folder);
+
+  try {
+    const allFiles = await fs.readdir(databaseDir);
+
+    const datas = await Promise.all(
+      allFiles.map(async (file) => {
+        const filePath = path.join(folder, file);
+        const fileNameWoExtension = path.basename(file, path.extname(file));
+        const dataFetcher = new DataFetcher(filePath);
+
+        const name: string = dataFetcher.fetchByPropertyName('Name:') || '-';
+        const history: PositionData[] = dataFetcher.fetchDataPosition();
+        const hasCrypto = !skipFilterCrypto && history.some(h => isCryptoSymbol(h.symbol ?? ''));
+
+        let gain = 0;
+        let drawdown = 0;
+        let drawdownFloating = 0;
+        let profit = 0;
+        let winRate: string | null = null;
+
+        const deposit = dataFetcher.getDeposit();
+        const equity = dataFetcher.getEquity?.() ?? (deposit || 0);
+
+        if (hasCrypto) {
+          const filtered = history.filter(h => !isCryptoSymbol(h.symbol ?? ''));
+
+          if (filtered.length === 0 || deposit <= 0) {
+            gain = 0;
+            drawdown = 0;
+            profit = 0;
+            winRate = null;
+          } else {
+            profit = filtered.reduce((sum, t) => sum + (t.profit ?? 0), 0);
+            gain = Number(((profit / deposit) * 100).toFixed(2));
+            drawdown = calculateMaxDrawdown(filtered, deposit);
+            const balance = deposit + profit;
+            drawdownFloating = calculateDrawdownFloating(balance, equity);
+
+            const won = filtered.filter(t => (t.type === 'buy' || t.type === 'sell') && (t.profit ?? 0) > 0).length;
+            const lost = filtered.filter(t => (t.type === 'buy' || t.type === 'sell') && (t.profit ?? 0) < 0).length;
+            const total = won + lost;
+            winRate = total > 0 ? `${((won / total) * 100).toFixed(1)} %` : null;
+          }
+        } else {
+          profit = typeof dataFetcher.getTotalProfit() === 'number'
+            ? dataFetcher.getTotalProfit()
+            : parseFloat(`${dataFetcher.getTotalProfit()}`.replace(/[^\d.-]/g, '')) || 0;
+
+          gain = deposit > 0 ? Number(((profit / deposit) * 100).toFixed(2)) : 0;
+          const ddHistory = dataFetcher.getFilteredHistory([]);
+          drawdown = calculateMaxDrawdown(ddHistory, deposit);
+
+          const balance = deposit + profit;
+          drawdownFloating = calculateDrawdownFloating(balance, equity);
+          winRate = `${dataFetcher.getWinrate().toFixed(1)} %`;
+        }
+
+        return {
+          name,
+          placement: 1,
+          gain,
+          drawdown,
+          drawdownFloating,
+          profit,
+          winRate,
+          fileName: fileNameWoExtension,
+        };
+      })
+    );
+
+    datas.sort((a, b) => {
+      if (b.gain === a.gain) {
+        if (a.drawdown === b.drawdown) return b.profit - a.profit;
+        return a.drawdown - b.drawdown;
+      }
+      return b.gain - a.gain;
+    });
+
+    datas.forEach((d, i) => (d.placement = i + 1));
+    return datas;
+  } catch (err) {
+    console.error('Error reading leaderboard data:', err);
+    return [];
+  }
+});

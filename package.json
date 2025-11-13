@@ -1,0 +1,33 @@
+{
+  "name": "nuxt-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "nuxt build",
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare"
+  },
+  "dependencies": {
+    "@nuxt/fonts": "0.11.1",
+    "@nuxt/icon": "1.11.0",
+    "@nuxtjs/tailwindcss": "6.13.2",
+    "@types/node-cache": "^4.2.5",
+    "@vesp/nuxt-fontawesome": "1.2.1",
+    "cheerio": "^1.0.0",
+    "dayjs": "^1.11.13",
+    "node-cache": "^5.1.2",
+    "nuxt": "^3.16.1",
+    "nuxt-highcharts": "^3.1.1",
+    "openai": "^4.95.0",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@fortawesome/free-brands-svg-icons": "^6.7.2",
+    "@fortawesome/free-regular-svg-icons": "^6.7.2",
+    "@fortawesome/free-solid-svg-icons": "^6.7.2",
+    "@types/node": "^22.13.11"
+  }
+}
